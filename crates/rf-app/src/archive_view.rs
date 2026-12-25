@@ -277,8 +277,12 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
+            // names already inside: asked as a copy into a folder asks (Discord thread 1584951157380485440: a file pasted over one of
+            // the same name always came in as "name (2)"); no answer is a cancel
+            let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
+            let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
             let mut prog = crate::status_center::archive_progress_pub(&t);
-            match rf_archive::add(&started, &sources, &inner_dir, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+            match rf_archive::add_with(&started, &sources, &inner_dir, &opts, &taken_as, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
                 Ok(_) => Ok(true),
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
                 Err(e) => Err(e),
@@ -286,6 +290,53 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
         },
         Some(Box::new(move |_, cx| finish_write(&done, cx))),
     );
+}
+
+/// What becomes of each added item whose name is already in the archive's folder, by its name: asked through the operation's
+/// "These items already exist" dialog. `None`: the dialog was closed or the operation cancelled. Nothing taken, nothing asked.
+fn ask_clashes(
+    t: &rf_win::fileops::Tracker,
+    archive: &Path,
+    sources: &[PathBuf],
+    inner_dir: &str,
+    opts: &rf_archive::Options,
+) -> anyhow::Result<Option<std::collections::HashMap<String, rf_archive::Taken>>> {
+    use rf_win::fastcopy::{Conflict, Resolve};
+    let mut answers = std::collections::HashMap::new();
+    let clashes = rf_archive::add_clashes(archive, sources, inner_dir, opts)?;
+    let Some(ask) = t.ask.as_ref().filter(|_| !clashes.is_empty()) else { return Ok(Some(answers)) };
+    let list: Vec<(String, Conflict)> = clashes
+        .into_iter()
+        .filter_map(|(top, there)| {
+            let src = sources.iter().find(|s| s.file_name().is_some_and(|n| n.to_string_lossy() == top))?.clone();
+            let m = std::fs::metadata(&src).ok();
+            let dst_time = (there.modified_ms > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_millis(there.modified_ms as u64));
+            let dst = there.path.split('/').fold(archive.to_path_buf(), |p, c| p.join(c));
+            let c = Conflict {
+                src,
+                dst,
+                src_dir: m.as_ref().is_some_and(|m| m.is_dir()),
+                dst_dir: there.is_dir,
+                src_size: m.as_ref().map_or(0, |m| m.len()),
+                dst_size: there.size,
+                src_time: m.and_then(|m| m.modified().ok()),
+                dst_time,
+            };
+            Some((top, c))
+        })
+        .collect();
+    let conflicts: Vec<Conflict> = list.iter().map(|(_, c)| c.clone()).collect();
+    let Some(resolved) = ask(&conflicts) else { return Ok(None) };
+    for ((top, _), r) in list.into_iter().zip(resolved) {
+        let taken = match r {
+            Resolve::Replace => rf_archive::Taken::Replace,
+            Resolve::Skip => rf_archive::Taken::Skip,
+            Resolve::KeepBoth => rf_archive::Taken::KeepBoth,
+            Resolve::As(name) => rf_archive::Taken::As(name),
+        };
+        answers.insert(top, taken);
+    }
+    Ok(Some(answers))
 }
 
 /// F2 inside an archive: renames the entry (a folder renames everything below it).
@@ -679,6 +730,40 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
     Ok(out.into_values().collect())
 }
 
+/// The items anywhere below `inner` whose name `is_match` takes, at most `max`, each with the folder it is in, written below `root`
+/// (the place searched, as the window shows it). Enter in the search box inside an archive (issue 2993: it went to the disk walk,
+/// which answered "folder not found" for the archive file). Disk access.
+pub fn search_inside(archive: &Path, inner: &Path, root: &Path, is_match: &dyn Fn(&str) -> bool, max: usize) -> anyhow::Result<Vec<(Entry, PathBuf)>> {
+    Ok(matching(&listing(archive)?, &member_prefix(inner), root, is_match, max))
+}
+
+fn matching(list: &[rf_archive::ArchiveEntry], prefix: &str, root: &Path, is_match: &dyn Fn(&str) -> bool, max: usize) -> Vec<(Entry, PathBuf)> {
+    let mut out = Vec::new();
+    // (many archives have no entry for a folder: folders are told by the paths of what is in them, and listed once)
+    let mut folders = std::collections::HashSet::new();
+    for e in list {
+        let p = e.path.replace('\\', "/");
+        let Some(rest) = p.trim_matches('/').strip_prefix(prefix).filter(|rest| !rest.is_empty()) else { continue };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let mut at = root.to_path_buf();
+        for (i, name) in parts.iter().enumerate() {
+            if out.len() >= max {
+                return out;
+            }
+            let is_dir = i + 1 < parts.len() || e.is_dir;
+            let here = at.join(name);
+            if (!is_dir || folders.insert(here.to_string_lossy().to_lowercase())) && is_match(name) {
+                // as `list_inside` shows them: read-only, encrypted members with the lock
+                let attrs = if is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
+                let (kind, size) = if is_dir { (EntryKind::Dir, 0) } else { (EntryKind::File, e.size) };
+                out.push((Entry::new(name, kind, size, e.modified_ms, 0, attrs), at.clone()));
+            }
+            at = here;
+        }
+    }
+    out
+}
+
 /// Where items opened or copied out of archives are extracted.
 pub(crate) fn temp_root() -> PathBuf {
     std::env::temp_dir().join("rustyfiles-arsiv")
@@ -796,6 +881,10 @@ pub fn clean_temp() {
     clean_temp_in(&temp_root(), TEMP_MAX_BYTES);
 }
 
+/// A file beside the temp copies of a cut that waits for its paste (`shell_view::delete_once_moved`). The size limit leaves such a
+/// folder alone, whichever running rustyfiles cleans. The age limit does not: a mark left by a crash must not keep it for ever.
+pub(crate) const CUT_WAITS: &str = ".rustyfiles-cut-waits";
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
@@ -808,7 +897,7 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
         let made = m.created().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if made.elapsed().is_ok_and(|a| a > old) {
             let _ = std::fs::remove_dir_all(e.path());
-        } else {
+        } else if !e.path().join(CUT_WAITS).exists() {
             folders.push((made, e.path(), folder_bytes(&e.path())));
         }
     }
@@ -1411,6 +1500,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 5263: a cut's copies were cleaned up before they were pasted.
+    #[test]
+    fn temp_clean_leaves_a_cut_that_waits_for_its_paste() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["cut", "middle", "newest"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("copy.bin"), vec![7u8; 40]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(base.join("cut").join(CUT_WAITS), b"").unwrap();
+        clean_temp_in(&base, 40);
+        assert!(base.join("cut").join("copy.bin").exists());
+        assert!(!base.join("middle").exists());
+        assert!(base.join("newest").join("copy.bin").exists());
+        std::fs::remove_file(base.join("cut").join(CUT_WAITS)).unwrap();
+        clean_temp_in(&base, 40);
+        assert!(!base.join("cut").exists(), "an ended cut is cleaned as before");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn disabling_password_retention_clears_and_forgets_passwords() {
         let p = PathBuf::from("secret_test_3484.zip");
@@ -1432,5 +1542,29 @@ mod tests {
 
         // restore default for other tests in the same process
         set_remember_passwords(true);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::matching;
+    use std::path::Path;
+
+    #[test]
+    fn a_search_finds_files_and_unlisted_folders_below_the_place_searched() {
+        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false };
+        let list = [e("top/in/INSTALL.txt", false), e("top/in/other.dll", false), e("top/install_dir/a.bin", false), e("elsewhere/install.txt", false)];
+        let found = |max| -> Vec<(String, bool, String)> {
+            matching(&list, "top/", Path::new(r"C:\a.zip\top"), &|n| n.to_lowercase().contains("in"), max)
+                .into_iter()
+                .map(|(e, p)| (e.name.to_string(), e.is_dir(), p.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let row = |n: &str, d, p: &str| (n.to_string(), d, p.to_string());
+        assert_eq!(
+            found(10),
+            [row("in", true, r"C:\a.zip\top"), row("INSTALL.txt", false, r"C:\a.zip\top\in"), row("install_dir", true, r"C:\a.zip\top"), row("a.bin", false, r"C:\a.zip\top\install_dir")]
+        );
+        assert_eq!(found(1).len(), 1);
     }
 }

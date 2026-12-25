@@ -62,6 +62,19 @@ impl Machine {
         self.phase = Phase::Failed { at_ms: now_ms };
     }
 
+    /// Resets a failed glass state machine after a display wake so it retries immediately with a fresh retry budget (#4729).
+    ///
+    /// Leaves healthy (`Running`) and in-flight (`Starting`) machines untouched and returns `true` only when a retry should start.
+    pub fn recover_after_wake(&mut self) -> bool {
+        if matches!(self.phase, Phase::Failed { .. }) {
+            self.retries = 0;
+            self.phase = Phase::Starting;
+            true
+        } else {
+            false
+        }
+    }
+
     /// One look at the engine's report (`state` is what `rf_win::glass::state` says) at `now_ms`.
     pub fn observe(&mut self, engine: &GlassState, now_ms: u64) -> Act {
         match self.phase {
@@ -166,7 +179,7 @@ impl PopupGlass {
     /// caller moves both with `rf_win::glass::set_options`. The system's rounding is not asked for here: the caller has put it away
     /// (`rf_win::dock::grow::set_frameless`).
     pub fn start_panel_shaped(hwnd: isize, dark: bool, shape: [f32; 4], radius_px: f32) -> PopupGlass {
-        let opts = rf_win::glass::GlassOptions { dark, radius_px: Some(radius_px), cut_corners: true, shape: Some(shape), shadow: None };
+        let opts = rf_win::glass::GlassOptions { dark, radius_px: Some(radius_px), cut_corners: true, shape: Some(shape), shadow: None, notch_ear: None };
         Self::start_with_options(hwnd, dark, true, Some(opts))
     }
 
@@ -531,6 +544,31 @@ mod tests {
         assert_eq!(m.observe(&GlassState::Starting, 6_050), Act::Nothing);
         assert_eq!(m.observe(&GlassState::Running, 6_100), Act::Nothing);
         assert!(!m.fallback());
+    }
+
+    #[test]
+    fn wake_recovery_restarts_failed_or_exhausted_machine_without_touching_running() {
+        // Exhaust all retries while the monitor is asleep.
+        let mut m = Machine::default();
+        m.attach_failed(0);
+        assert_eq!(m.observe(&GlassState::Off, 5_000), Act::Retry);
+        assert!(matches!(m.observe(&GlassState::Failed("asleep".into()), 5_100), Act::GiveUp(_)));
+        assert_eq!(m.observe(&GlassState::Off, 35_100), Act::Retry);
+        assert!(matches!(m.observe(&GlassState::Failed("asleep".into()), 35_200), Act::GiveUp(_)));
+        assert_eq!(m.observe(&GlassState::Off, 155_200), Act::Retry);
+        assert!(matches!(m.observe(&GlassState::Failed("asleep".into()), 155_300), Act::GiveUp(_)));
+        assert_eq!(m.retries, 3);
+        assert_eq!(m.observe(&GlassState::Off, 10_000_000), Act::Nothing);
+
+        // Waking the display resets the retry budget and transitions back to Starting.
+        assert!(m.recover_after_wake());
+        assert_eq!(m.phase, Phase::Starting);
+        assert_eq!(m.retries, 0);
+        // Calling again while Starting or Running is a no-op.
+        assert!(!m.recover_after_wake());
+        assert_eq!(m.observe(&GlassState::Running, 10_000_100), Act::Nothing);
+        assert!(!m.fallback());
+        assert!(!m.recover_after_wake());
     }
 
     #[test]
