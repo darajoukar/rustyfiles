@@ -1720,6 +1720,13 @@ fn toolbar_icon_of(key: &str) -> L {
         "selectsame" => L::Files,
         "compress" => L::Archive,
         "extract" => L::FolderOutput,
+        // (as in the View menu, `ctx_menu::layout_items`)
+        "viewdetails" => L::List,
+        "viewlist" => L::TextAlignJustify,
+        "viewcards" => L::LayoutList,
+        "viewgrid" => L::LayoutGrid,
+        "viewphotos" => L::Images,
+        "viewcolumns" => L::Columns3,
         "more" => L::Ellipsis,
         "filter" => L::ListFilter,
         "sort" => L::ArrowUpDown,
@@ -5151,6 +5158,19 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Text), card(
         p,
+        L::PanelLeft,
+        t!("Kenar çubuğunda simge boyutu"),
+        Some(t!("Yalnızca kenar çubuğundaki simgelerin boyutu; satırlar ve yazılar değişmez")),
+        dropdown(
+            "sidebar-icon-size",
+            p,
+            u32::from(s.sidebar_icon_px),
+            vec![(16, t!("Normal").into()), (20, t!("Büyük").into()), (24, t!("Çok büyük").into())],
+            |s, v| s.sidebar_icon_px = v as u16,
+        ),
+    )));
+    v.push((ag(AppearanceGroup::Text), card(
+        p,
         L::Minimize2,
         t!("Kompakt pencere"),
         Some(t!("Sekmeler, adres çubuğu ve komut çubuğu daha ince olur, içerik pencerenin sağına ve altına kadar uzanır. Simgeler ve yazılar aynı boyda kalır.")),
@@ -5289,6 +5309,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let space = s.sidebar_drive_space;
     let bars = s.sidebar_drive_bars;
     let free = s.sidebar_drive_free;
+    let eject = s.sidebar_eject_button;
     let net_apart = s.sidebar_network_drives_apart;
     let recycle_place = s.sidebar_recycle_place;
     let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
@@ -5349,6 +5370,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Boş alanı göster"), Some(t!("Sayılar kullanılan yerine boş alanı ve toplamı söyler")), switch("sb-drive-free", &pp, free, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_drive_free = !free)
+                })),
+                sub(&pp, t!("Güvenle çıkar düğmesi"), Some(t!("USB sürücülerin ve disklerin satırının sonunda; kapalıyken Güvenle çıkar yalnızca sağ tık menüsündedir")), switch("sb-eject", &pp, eject, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_eject_button = !eject)
                 })),
                 sub(&pp, t!("Bulut ve Linux"), None, switch("sb-cloud", &pp, shown("cloud"), {
                     let on = shown("cloud");
@@ -5418,7 +5442,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 32] = [
+            const BUTTONS: [(&str, &str, &str, bool); 38] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -5445,6 +5469,12 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("selectsame", "tb-selectsame", "Aynı türdekileri seç", true),
                 ("compress", "tb-compress", "Sıkıştır", true),
                 ("extract", "tb-extract", "Çıkar", true),
+                ("viewdetails", "tb-viewdetails", "Ayrıntılar görünümü", true),
+                ("viewlist", "tb-viewlist", "Liste görünümü", true),
+                ("viewcards", "tb-viewcards", "Kart görünümü", true),
+                ("viewgrid", "tb-viewgrid", "Izgara görünümü", true),
+                ("viewphotos", "tb-viewphotos", "Fotoğraf görünümü", true),
+                ("viewcolumns", "tb-viewcolumns", "Sütun görünümü", true),
                 ("more", "tb-more", "Diğer", false),
                 ("filter", "tb-filter", "Filtrele", false),
                 ("sort", "tb-sort", "Sırala ve gruplandır", false),
@@ -6236,6 +6266,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ]
     };
     let (list_thumbs, badge, badge_corner, app_badge) = (s.list_thumbnails, s.video_badge, s.video_badge_corner, s.thumb_app_badge);
+    let sharp_pixels = s.thumb_sharp_pixels;
     let (placeholder, preview_placeholder) = (s.windows_placeholder_icons, s.windows_preview_icons);
     #[cfg(windows)]
     let hide_folders = s.hide_folder_thumbnails;
@@ -6289,6 +6320,12 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Küçük resimlerde uygulamanın simgesi"),
                     Some(t!("Izgarada küçük resmin köşesinde, dosyayı açan uygulamanın küçük simgesi")),
                     switch("thumb-app-badge", &pp, app_badge, move |_, cx| settings::update(cx, |s| s.thumb_app_badge = !app_badge)),
+                )),
+                Kid::of(sub(
+                    &pp,
+                    t!("Çok küçük resimlerin pikselleri keskin"),
+                    Some(t!("Kenarı en çok 128 piksel olan resimler (piksel sanatı, oyun dokuları) kutucuklarında bulanıklaşmadan büyütülür")),
+                    switch("thumb-sharp-pixels", &pp, sharp_pixels, move |_, cx| settings::update(cx, |s| s.thumb_sharp_pixels = !sharp_pixels)),
                 )),
                 Kid::free(sub(
                     &pp,
@@ -6424,6 +6461,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Satırın boş yerinden sürükleyince seçim kutusu çizilsin"),
         Some(t!("Ayrıntılar ve Sütunlar görünümünde. Kapalıyken öğe, satırının neresinden tutulursa tutulsun sürüklenir.")),
         sw("row-box", p, s.row_selection_box, |s, v| s.row_selection_box = v),
+    ));
+    v.push(card(
+        p,
+        L::ListChecks,
+        t!("Ayrıntılar'da seçim kutusu yalnızca sütunların içinden başlasın"),
+        Some(t!("Son sütunun sağındaki ve son satırın altındaki boş yerden sürüklemek seçim kutusu çizmez.")),
+        sw("box-in-columns", p, s.details_box_in_columns, |s, v| s.details_box_in_columns = v),
     ));
     v.push(card(
         p,
@@ -6621,6 +6665,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 vec![(crate::settings::PasteImageFormat::Png, "PNG".into()), (crate::settings::PasteImageFormat::Jpeg, "JPG".into()), (crate::settings::PasteImageFormat::Webp, "WebP".into())],
                 |s, v| s.paste_image_format = v,
             ),
+        ));
+        v.push(card(
+            p,
+            L::Link,
+            t!("Yeni kısayollara kısa ad"),
+            Some(t!("Yeni bir kısayol yalnızca dosyanın adını alır: \"rapor.pdf - Kısayol\" yerine \"rapor\"")),
+            sw("short-shortcut-names", p, s.short_shortcut_names, |s, v| s.short_shortcut_names = v),
         ));
         use crate::settings::QuickExtract as X;
         let options = vec![
@@ -7095,15 +7146,15 @@ const SHORTCUT_GROUPS: [&str; 8] = ["Sekmeler", "Gezinme", "Görünüm", "Sıral
 fn shortcut_group(action: &str) -> Option<usize> {
     Some(match action {
         "NewTab" | "OpenSelectedInNewTab" | "NewWindow" | "CloseTab" | "NextTab" | "PrevTab" | "DuplicateTab" | "CloseOtherTabs" | "CloseAllTabs" | "CloseTabsToRight"
-        | "CloseTabsToLeft" | "ReopenClosedTab" | "SearchTabs" | "OpenInNewWindow" | "SaveSession" => 0,
+        | "CloseTabsToLeft" | "ReopenClosedTab" | "SearchTabs" | "OpenInNewWindow" | "SaveSession" | "NextRecentTab" | "PrevRecentTab" => 0,
         "GoBack" | "GoForward" | "GoUp" | "GoHome" | "GoSettings" | "GoRecycleBin" | "FocusAddress" | "FocusSearch" | "ToggleFilter"
         | "DrivePickerLeft" | "DrivePickerRight" | "GoToFolderAlias" | "SearchFolderHistory" | "QuickJump" | "Refresh" | "ShowContextMenu" => 1,
-        "ToggleHidden" | "ViewDetails" | "ViewGrid" | "ViewColumns" | "ViewCards" | "ViewList" | "ViewPhotos" | "ZoomIn" | "ZoomOut" | "ToggleShelf"
+        "ToggleHidden" | "ViewDetails" | "ViewGrid" | "ViewColumns" | "ViewCards" | "ViewList" | "ViewPhotos" | "ZoomIn" | "ZoomOut" | "ToggleShelf" | "ToggleBookmarksBar"
         | "ToggleFullscreen" | "ToggleAlwaysOnTop" | "ToggleCompactOverlay" | "TogglePreview" | "ToggleSidebar" | "ToggleTheme"
         | "ToggleAllGroups" | "ToggleSingleClick" => 2,
         a if a.starts_with("Sort") => 3,
         "ToggleDualPane" | "SwitchPane" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
-        | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
+        | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
         "SelectAll" | "InvertSelection" | "ToggleSelection" => 5,
         "NewFolder" | "NewTextFile" | "DownloadFromLink" | "CopyItems" | "CutItems" | "PasteItems" | "PasteIntoSelected" | "PasteShortcut"
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
@@ -8718,7 +8769,12 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Kid::of(sub(
                     &pp,
                     t!("Aç / Kaydet penceresi nerede açılsın"),
-                    Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
+                    // (issue 5924: left where it was, it can be on another monitor than the program)
+                    Some(if placement == DialogPlacement::Last {
+                        t!("Pencere en son bırakıldığı ekranda ve yerde açılır; o ekran yoksa programın olduğu ekranın ortasında.")
+                    } else {
+                        t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")
+                    }),
                     dropdown(
                         "dialog-placement",
                         &pp,
@@ -8726,6 +8782,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         vec![
                             (DialogPlacement::Center, t!("Ekranın ortası").into()),
                             (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
+                            (DialogPlacement::Last, t!("En son bırakıldığı yer").into()),
                         ],
                         |s, v| s.dialog_placement = v,
                     ),

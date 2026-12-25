@@ -760,40 +760,46 @@ fn size_group(size: u64) -> (u32, &'static str) {
 }
 
 /// The groups of a list, each once: a group is told apart by its order number and its label.
-struct GroupTable {
+struct GroupTable<'a> {
     groups: Vec<(u32, std::borrow::Cow<'static, str>)>,
-    by_rank: std::collections::HashMap<u32, Vec<u32>>,
+    first_by_rank: std::collections::HashMap<u32, u32>,
+    by_label: std::collections::HashMap<u32, std::collections::HashMap<std::borrow::Cow<'static, str>, u32>>,
+    /// The group ids already looked up for a name's first letter or a file's extension. A folder has a few
+    /// dozen of these, not one per entry, so each label is made and compared once per group.
+    name_ids: std::collections::HashMap<char, u32>,
+    type_ids: std::collections::HashMap<(u8, &'a str), u32>,
 }
 
-impl GroupTable {
+impl GroupTable<'_> {
     /// The index of the group `(rank, label)`. When the rank alone tells the group (`unique`) the label is made only for the first
     /// entry of it: a list of 100,000 files has a few dozen days, not 100,000 labels.
     fn id(&mut self, rank: u32, unique: bool, label: impl FnOnce() -> std::borrow::Cow<'static, str>) -> u32 {
-        if let Some(ids) = self.by_rank.get(&rank) {
-            if unique {
-                return ids[0];
-            }
-            let label = label();
-            if let Some(&id) = ids.iter().find(|&&id| self.groups[id as usize].1 == label) {
+        if unique {
+            if let Some(&id) = self.first_by_rank.get(&rank) {
                 return id;
             }
-            return self.push(rank, label);
+            return self.push(rank, label());
         }
-        self.push(rank, label())
+        let label = label();
+        if let Some(&id) = self.by_label.get(&rank).and_then(|m| m.get(&label)) {
+            return id;
+        }
+        self.push(rank, label)
     }
 
     fn push(&mut self, rank: u32, label: std::borrow::Cow<'static, str>) -> u32 {
         let id = self.groups.len() as u32;
+        self.first_by_rank.entry(rank).or_insert(id);
+        self.by_label.entry(rank).or_default().insert(label.clone(), id);
         self.groups.push((rank, label));
-        self.by_rank.entry(rank).or_default().push(id);
         id
     }
 }
 
 /// The group (an index into `table`) of an entry for the keys the entry alone gives.
-fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 {
+fn group_id<'a>(g: GroupBy, e: &'a Entry, ctx: &DayCtx, table: &mut GroupTable<'a>) -> u32 {
     use std::borrow::Cow::{Borrowed, Owned};
-    let day = |table: &mut GroupTable, ms| {
+    let day = |table: &mut GroupTable<'a>, ms| {
         let (rank, label) = relative_day_in(ms, ctx);
         table.id(rank, true, || Borrowed(label))
     };
@@ -806,7 +812,20 @@ fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 
             None => table.id(u32::MAX, true, || Borrowed("Bilinmiyor")),
         },
         GroupBy::Type => {
-            if e.is_dir() { table.id(0, true, || Borrowed("Klasörler")) } else { table.id(1, false, || Owned(icons::type_label(e))) }
+            if e.is_dir() {
+                return table.id(0, true, || Borrowed("Klasörler"));
+            }
+            let (kind, key) = match icons::part_of_archive(e) {
+                Some(ext) => (1u8, ext),
+                None => (0u8, &*e.ext),
+            };
+            if let Some(&id) = table.type_ids.get(&(kind, key)) {
+                return id;
+            }
+            let label = if kind == 1 { icons::part_label(key) } else { icons::type_label_of(false, key) };
+            let id = table.id(1, false, || Owned(label));
+            table.type_ids.insert((kind, key), id);
+            id
         }
         GroupBy::Size => {
             if e.is_dir() {
@@ -818,7 +837,12 @@ fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 
         GroupBy::Name => {
             let c = e.name.chars().next().unwrap_or('#');
             if c.is_alphabetic() {
-                table.id(1, false, || Owned(name_initial(c, crate::i18n::is_tr())))
+                if let Some(&id) = table.name_ids.get(&c) {
+                    return id;
+                }
+                let id = table.id(1, false, || Owned(name_initial(c, crate::i18n::is_tr())));
+                table.name_ids.insert(c, id);
+                id
             } else {
                 table.id(0, true, || Borrowed("#"))
             }
@@ -1047,9 +1071,10 @@ fn location_fit_width(widest: f32) -> u16 {
     (widest + 16. + 12.).round().clamp(70., 1000.) as u16
 }
 
-/// Drag payload of a details-header column edge.
+/// Drag payload of a details-header column edge: the view it belongs to. Every view hears a drag's moves, and the other pane
+/// must not follow them.
 #[derive(Clone)]
-struct ColumnResize;
+struct ColumnResize(EntityId);
 struct ColumnGhost;
 
 #[derive(Clone)]
@@ -1523,7 +1548,13 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
         let ctx = DayCtx::new(chrono::Local::now());
-        let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default() };
+        let mut table = GroupTable {
+            groups: Vec::new(),
+            first_by_rank: Default::default(),
+            by_label: Default::default(),
+            name_ids: Default::default(),
+            type_ids: Default::default(),
+        };
         // the group of every visible entry, in `v`'s order
         let ids: Vec<u32> = v
             .iter()
@@ -1574,6 +1605,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
         v = grouped;
         let mut current: Option<u32> = None;
         let mut header_ix = 0;
+        rows.reserve(v.len() + table.groups.len());
         row_of_vi = Vec::with_capacity(v.len());
         for (vi, &g) in group_of.iter().enumerate() {
             if current != Some(g) {
@@ -2211,6 +2243,9 @@ pub struct FolderView {
     icon_hit: bool,
     /// The press was on the text of one of the row's other cells (its date, type, size…; set by `held_text`).
     text_hit: bool,
+    /// The last press was on a Details row beside its name and icon, which `details_name_only` leaves to the list's empty space: it
+    /// was still inside the columns (issue 5929).
+    row_space_hit: bool,
     /// A middle-click landed on an item and was left to bubble (e.g. a plain file for auto-scroll);
     /// read and cleared by `rows-bg` so it does not treat the press as empty space (#4349).
     middle_item_hit: bool,
@@ -2763,6 +2798,7 @@ impl FolderView {
             name_hit: false,
             icon_hit: false,
             text_hit: false,
+            row_space_hit: false,
             middle_item_hit: false,
             slow_click: None,
             slow_click_serial: 0,
@@ -8633,8 +8669,12 @@ impl FolderView {
         point(pos.x - b.origin.x - off.x, pos.y - b.origin.y - off.y)
     }
 
-    fn begin_marquee(&mut self, ev: &MouseDownEvent) {
+    /// A press on the list's empty space starts a selection box. `in_row`: it was on a row, beside its name (`row_space_hit`).
+    fn begin_marquee(&mut self, ev: &MouseDownEvent, in_row: bool, cx: &App) {
         if !can_marquee(self.error.is_some(), self.visible.len()) {
+            return;
+        }
+        if !empty_space_starts_box(self.view_mode, in_row, cx.global::<crate::settings::Settings>().details_box_in_columns) {
             return;
         }
         let p = self.content_point(ev.position);
@@ -9838,7 +9878,9 @@ impl FolderView {
         // the files, and whether they all come from here, once per drag (a drag may hold thousands of paths)
         let same = r.paths.as_ref().is_some_and(|(p, _)| p.len() == paths.len() && p.first() == paths.first());
         if !same {
-            let here = dir.as_deref().is_some_and(|d| !paths.is_empty() && paths.iter().all(|p| p.parent() == Some(d)));
+            // (not for items still inside an archive, issue 5819: there is no file to convert yet)
+            let here = dir.as_deref().is_some_and(|d| !paths.is_empty() && paths.iter().all(|p| p.parent() == Some(d)))
+                && !crate::archive_view::dropped_from_inside(paths);
             r.paths = Some((std::rc::Rc::new(paths.to_vec()), here));
             r.rest = None;
         }
@@ -10747,7 +10789,7 @@ impl FolderView {
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
                     }),
                 )
-                .on_drag(ColumnResize, |_, _, _, cx| cx.new(|_| ColumnGhost))
+                .on_drag(ColumnResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost))
         };
         let vis = self.visible_cols(cx);
         let (show_tags, show_git, show_sync) = (vis.tags, vis.git, vis.sync);
@@ -10802,6 +10844,9 @@ impl FolderView {
             .border_color(p.divider)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
+                if e.drag(cx).0 != cx.entity_id() {
+                    return;
+                }
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
@@ -11075,7 +11120,8 @@ impl FolderView {
     }
 
     /// Writes dragged column widths to Settings once the drag pauses (a save per move would
-    /// rewrite settings.toml dozens of times a second).
+    /// rewrite settings.toml dozens of times a second). The drag itself goes on: the button may still be held after a pause, and
+    /// the edge has to follow the pointer again (issue 5994).
     fn schedule_col_save(&mut self, cx: &mut Context<Self>) {
         self.col_save_gen += 1;
         let generation = self.col_save_gen;
@@ -11086,16 +11132,13 @@ impl FolderView {
                     return;
                 }
                 if let Some(n) = v.name_live.take() {
-                    v.col_drag = None;
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(n) = v.location_live.take() {
-                    v.col_drag = None;
                     v.col_dragged &= !(1 << LOCATION_COL);
                     v.update_cols(cx, |c| c.location_width = n.round().clamp(70., 1000.) as u16);
                 }
                 if let Some(w) = v.col_live.take() {
-                    v.col_drag = None;
                     // only the columns that were dragged: the live widths of the others are measured ones, and storing them would
                     // end their being automatic
                     let dragged = std::mem::take(&mut v.col_dragged);
@@ -11507,6 +11550,7 @@ impl FolderView {
                             this.icon_hit = false;
                             this.slow_click = None;
                             this.hover_pick = None;
+                            this.row_space_hit = true;
                             return;
                         }
                         this.on_row_mouse_down(vi, ev, window, cx);
@@ -11906,6 +11950,7 @@ impl FolderView {
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus, cx);
+                            let in_row = std::mem::take(&mut this.row_space_hit);
                             // Settings → "Double-click an empty area to go up": when both clicks were made on the empty area of
                             // this listing (a double click that opened this folder does not also leave it)
                             let second = is_second_click(ev.click_count);
@@ -11926,7 +11971,7 @@ impl FolderView {
                                 this.focus_walk = false;
                                 cx.notify();
                             }
-                            this.begin_marquee(ev);
+                            this.begin_marquee(ev, in_row, cx);
                         }),
                     )
                     .on_mouse_down(
@@ -12582,11 +12627,12 @@ impl FolderView {
         // the tiles a click selects, in the order they are drawn, for the arrow keys (issue 2072)
         let mut nav: Vec<HomeGroup> = Vec::new();
         if shown("quick") {
-            nav.push(HomeGroup { cols: tile_cols(avail, 140., 220., 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(crate::places::pin_title).collect(), kind: 0 });
+            nav.push(HomeGroup { cols: tile_cols(avail, 140., 220., 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(|f| crate::places::pin_title(f, &cx.global::<crate::settings::Settings>().pinned_names)).collect(), kind: 0 });
         }
         let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
         let labels = {
-            let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f), f.path.as_path())).collect();
+            let names = &cx.global::<crate::settings::Settings>().pinned_names;
+            let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f, names), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
         };
         for (i, f) in pinned.into_iter().enumerate() {
@@ -14394,6 +14440,13 @@ fn can_marquee(error: bool, visible: usize) -> bool {
     !error && visible > 0
 }
 
+/// Whether a press on the list's empty space starts a selection box. In Details that space is what is right of the columns and below
+/// the last row, and with `only_in_columns` no box starts there (issue 5929), except from the part of a row (`in_row`) that
+/// `details_name_only` turned into empty space. The other views have no columns, and a box starts anywhere in them.
+fn empty_space_starts_box(mode: ViewMode, in_row: bool, only_in_columns: bool) -> bool {
+    !only_in_columns || in_row || mode != ViewMode::Details
+}
+
 /// Where a selection box reaches for a pointer at `pos`: the point itself inside the list's `area` (left, top, right, bottom), the
 /// nearest point of the area beyond it; and how far the pointer is past the top (negative) or the bottom (positive) edge.
 fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f32) {
@@ -15952,6 +16005,21 @@ mod row_press_tests {
 
     use super::{ViewMode, row_press_band};
 
+    /// Issue 5929: a box that starts only inside the columns of the Details view.
+    #[test]
+    fn a_box_starts_outside_the_columns_unless_the_setting_keeps_it_in() {
+        use super::empty_space_starts_box;
+        assert!(!crate::settings::Settings::default().details_box_in_columns, "off by default");
+        for in_row in [false, true] {
+            assert!(empty_space_starts_box(ViewMode::Details, in_row, false), "off: from anywhere, as before");
+        }
+        assert!(!empty_space_starts_box(ViewMode::Details, false, true), "right of the columns, or below the last row");
+        assert!(empty_space_starts_box(ViewMode::Details, true, true), "beside a name, where only names select");
+        for mode in [ViewMode::Grid, ViewMode::Columns] {
+            assert!(empty_space_starts_box(mode, false, true), "the other views keep their boxes");
+        }
+    }
+
     #[test]
     fn a_row_is_dragged_by_its_item_and_starts_a_box_from_its_empty_space() {
         for mode in [ViewMode::Details, ViewMode::Columns] {
@@ -17109,6 +17177,14 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
         }
         if is_dir {
             crate::workspace::drop_files(paths, target.clone(), cx);
+        } else if crate::archive_view::dropped_from_inside(paths.paths()) {
+            // (a program is given files it can open, not paths inside an archive)
+            let (target, window) = (target.clone(), window.window_handle());
+            crate::archive_view::extract_dropped(cx, paths.paths().to_vec(), move |real, cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    if program { crate::ops::drop_on_program(target, real, window, cx) } else { crate::ops::drop_on_handler(target, real, window, cx) }
+                });
+            });
         } else if program {
             crate::ops::drop_on_program(target.clone(), paths.paths().to_vec(), window, cx);
         } else {
@@ -18183,3 +18259,7 @@ mod selection_summary_cache_tests {
         assert_eq!(cache.get_or_compute(3, 1, &selected, &entries), (2, 250, true));
     }
 }
+
+#[cfg(test)]
+#[path = "folder_view/tests/group_cache_tests.rs"]
+mod group_cache_tests;
