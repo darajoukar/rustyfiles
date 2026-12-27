@@ -1254,7 +1254,7 @@ impl Places {
                     }
                 }
                 // A drive that is gone from the system (unplugged, ejected elsewhere) takes the panes on it Home, as our own eject does
-                // (issue 764: Explorer closes such tabs; going Home keeps the window's tabs as they were). A drive only hidden from the
+                // (issue 764), and closes the tabs that were only there for it (issue 5079). A drive only hidden from the
                 // list is still there and is left alone.
                 let gone: Vec<char> = p
                     .drives
@@ -1285,6 +1285,7 @@ impl Places {
                     for letter in gone {
                         log::info!("places: {letter}: is gone; panes on it go Home");
                         crate::workspace::release_drive(letter, cx);
+                        crate::workspace::close_drive_tabs(letter, cx);
                     }
                 });
             }

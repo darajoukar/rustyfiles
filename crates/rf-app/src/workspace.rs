@@ -962,7 +962,8 @@ pub struct Workspace {
     /// Space: big preview of the focused item over the file list.
     quick_look: Option<Entity<Preview>>,
     /// Panes sent Home because their drive was to be removed: letter, pane, folder and when (issue 5738).
-    moved_off: Vec<(char, WeakEntity<FolderView>, Location, std::time::Instant)>,
+    /// The `bool`: the pane had never been anywhere else, so its tab closes once the drive is really gone (issue 5079).
+    moved_off: Vec<(char, WeakEntity<FolderView>, Location, std::time::Instant, bool)>,
     shelf: Entity<crate::shelf_view::ShelfView>,
     shelf_open: bool,
     address: Entity<InputState>,
@@ -1466,6 +1467,16 @@ pub fn restore_drive(letter: char, cx: &mut App) {
     }
 }
 
+/// Drive `letter` has left the system: the tabs that were only there for it close. Not in [`release_drive`], which runs before a
+/// removal is tried: a refused eject would close them too, and leave no tab to return to the drive (issue 5738).
+pub fn close_drive_tabs(letter: char, cx: &mut App) {
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (handle, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let _ = handle.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.close_drive_tabs(letter, window, cx)));
+    }
+}
+
 /// `paths` are about to be deleted, moved or renamed: nothing of ours may hold a handle under them, or Windows refuses the move
 /// of a folder (the Recycle Bin is a move) with "Folder Access Denied" (issue 1236). In every window the folder tree closes its
 /// open folders there and a pane showing a folder inside goes to the folder above. Call it from no update of a window or a
@@ -1924,6 +1935,23 @@ fn tab_after_close(active: usize, ix: usize, left: usize, back: Option<usize>) -
 /// The tabs "Close other tabs" closes with `keep` in front: all but `keep`, and pinned tabs stay.
 fn others_to_close(pinned: &[bool], keep: usize) -> Vec<usize> {
     (0..pinned.len()).filter(|i| *i != keep && !pinned[*i]).collect()
+}
+
+/// Was the pane only ever on drive `letter`, in every folder its Back and Forward know?
+fn only_on_drive(h: &rf_core::history::History, letter: char) -> bool {
+    std::iter::once(h.current()).chain(h.back_entries()).chain(h.forward_entries()).all(|l| l.path().is_some_and(|p| on_drive(p, letter)))
+}
+
+/// Is the pane still where [`Workspace::release_drive`] left it: at Home, with nothing but drive `letter` behind it?
+fn left_at_home(h: &rf_core::history::History, letter: char) -> bool {
+    *h.current() == Location::Home && !h.can_forward() && h.back_entries().all(|l| l.path().is_some_and(|p| on_drive(p, letter)))
+}
+
+/// The tabs that close with a drive that is gone, of those that were only there for it (`only`). A window keeps one tab: the one in
+/// front.
+fn gone_with_drive(only: &[bool], active: usize) -> Vec<usize> {
+    let all = only.iter().all(|o| *o);
+    (0..only.len()).filter(|i| only[*i] && !(all && *i == active)).collect()
 }
 
 /// The tabs "Close tabs to the right / left" of `ix` closes; pinned tabs stay. Right to left the first tab is the rightmost one, so
@@ -5786,7 +5814,7 @@ impl Workspace {
         let now = std::time::Instant::now();
         // Refresh the timestamp of panes still sitting on Home from an earlier release of this drive,
         // and drop entries whose pane moved elsewhere so repeated locks do not expire them (issue 5738).
-        self.moved_off.retain_mut(|(l, weak, _, at)| {
+        self.moved_off.retain_mut(|(l, weak, _, at, _)| {
             if *l != letter {
                 return true;
             }
@@ -5802,7 +5830,8 @@ impl Workspace {
         for v in views {
             let here = v.read(cx).location().path().is_some_and(|p| on_drive(p, letter));
             if here {
-                self.moved_off.push((letter, v.downgrade(), v.read(cx).location().clone(), now));
+                let only = only_on_drive(&v.read(cx).history, letter);
+                self.moved_off.push((letter, v.downgrade(), v.read(cx).location().clone(), now, only));
                 v.update(cx, |v, cx| v.navigate(Location::Home, cx));
                 moved = true;
             }
@@ -5820,6 +5849,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Windows opens a tab for each volume of a drive that is plugged in: sent Home, they were left over, a few more every time (issue
+    /// 5079). A tab the user pinned, named, split or went on from is theirs and stays.
+    fn close_drive_tabs(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
+        let was = |t: &Tab| {
+            let moved = self.moved_off.iter().find(|m| m.0 == letter && m.4 && m.1.entity_id() == t.left.entity_id())?;
+            let theirs = t.pinned || t.name.is_some() || t.right.is_some() || !left_at_home(&t.left.read(cx).history, letter);
+            (!theirs).then(|| moved.2.clone())
+        };
+        let mut was: Vec<Option<Location>> = self.tabs.iter().map(was).collect();
+        let only: Vec<bool> = was.iter().map(Option::is_some).collect();
+        let closing = gone_with_drive(&only, self.active);
+        if closing.is_empty() {
+            return;
+        }
+        log::info!("{letter}: is gone; {} tab(s) that were only there for it close", closing.len());
+        let front = self.tabs[self.active].left.clone();
+        let before = closing.iter().filter(|i| **i < self.active).count();
+        for i in closing.into_iter().rev() {
+            self.tabs.remove(i);
+            self.closed.extend(was[i].take());
+        }
+        self.tab_scrolled_to = None;
+        match self.tabs.iter().position(|t| t.left == front) {
+            // (the tab in front stays there, and what is being typed in it too)
+            Some(ix) => self.active = ix,
+            None => self.activate((self.active - before).min(self.tabs.len() - 1), window, cx),
+        }
+        cx.notify();
+    }
+
     fn restore_drive(&mut self, letter: char, cx: &mut Context<Self>) {
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.moved_off).into_iter().partition(|m| m.0 == letter);
         self.moved_off = rest;
@@ -5833,7 +5892,7 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { mine.into_iter().filter(|m| m.2.path().is_some_and(Path::is_dir)).collect::<Vec<_>>() })
                 .await;
-            for (letter, view, to, _) in there {
+            for (letter, view, to, ..) in there {
                 let _ = view.update(cx, |v, cx| {
                     // (a pane the user has moved on since stays where it is)
                     if *v.location() == Location::Home {
@@ -17083,7 +17142,7 @@ mod recent_tab_tests {
 
 #[cfg(test)]
 mod pinned_tab_tests {
-    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks, unused_to_close};
+    use super::{Location, beside_slot, drag_destination, gone_with_drive, left_at_home, marks_to_restore, only_on_drive, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks, unused_to_close};
     use crate::settings::{SessionTabMark, Settings};
 
     /// Applies what `set_tab_pinned` does to a list of flags (the tab at `ix` moves to its destination with the flag flipped).
@@ -17167,6 +17226,38 @@ mod pinned_tab_tests {
         assert_eq!(side_to_close(&f, 4, false, false), vec![1, 2]);
         assert!(side_to_close(&[true, true, false], 2, false, false).is_empty(), "nothing to close when only pinned tabs are on that side");
         assert!(others_to_close(&[true, false], 1).is_empty());
+    }
+
+    #[test]
+    fn a_drive_that_is_gone_takes_the_tabs_that_were_only_there_for_it() {
+        let at = |p: &str| Location::Path(p.into());
+        let mut h = rf_core::history::History::new(at(r"E:\"));
+        assert!(only_on_drive(&h, 'E'));
+        assert!(!only_on_drive(&h, 'F'));
+        h.navigate(at(r"E:\photos"));
+        h.back();
+        assert!(only_on_drive(&h, 'E'), "folders of the same drive behind and ahead");
+        h.navigate(at(r"C:\Users"));
+        h.back();
+        assert!(!only_on_drive(&h, 'E'), "Forward still leads somewhere else");
+        let mut h = rf_core::history::History::new(Location::Home);
+        h.navigate(at(r"E:\"));
+        assert!(!only_on_drive(&h, 'E'), "a tab that was at Home goes back there");
+
+        // sent Home by the release, and what the user did with the tab before the drive was gone
+        let mut h = rf_core::history::History::new(at(r"E:\"));
+        assert!(!left_at_home(&h, 'E'), "it returned to the drive, which stayed");
+        h.navigate(Location::Home);
+        assert!(left_at_home(&h, 'E'));
+        h.navigate(at(r"C:\Users"));
+        assert!(!left_at_home(&h, 'E'), "the user went on in it");
+        h.back();
+        assert!(!left_at_home(&h, 'E'), "and Forward still leads there");
+
+        assert_eq!(gone_with_drive(&[false, true, true], 2), [1, 2]);
+        assert_eq!(gone_with_drive(&[true, true], 1), [0], "the window keeps the tab in front");
+        assert!(gone_with_drive(&[true], 0).is_empty());
+        assert!(gone_with_drive(&[false, false], 0).is_empty());
     }
 
     #[test]
