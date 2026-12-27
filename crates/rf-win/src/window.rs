@@ -96,6 +96,12 @@ pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
+/// The pointer's current screen coordinates in physical pixels (`None` when the desktop cannot be queried).
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
 pub fn maximize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
     unsafe {
@@ -131,6 +137,16 @@ pub fn set_app_id(id: &str) {
     let w = crate::wide::wide(id);
     if let Err(e) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(w.as_ptr())) } {
         log::warn!("app id: {e}");
+    }
+}
+
+/// Shows and hides this one window without DWM's fade.
+pub fn set_no_transitions(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    // (a four-byte BOOL)
+    let off = 1u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, std::mem::size_of::<u32>() as u32);
     }
 }
 
@@ -423,6 +439,8 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
         let h = HWND(hwnd as *mut _);
         let _ = ShowWindow(h, SW_SHOW);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+            let _ = BringWindowToTop(h);
             return;
         }
         let front = GetForegroundWindow();

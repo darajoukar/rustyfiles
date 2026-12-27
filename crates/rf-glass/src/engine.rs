@@ -602,6 +602,8 @@ struct Win {
     /// The glass is only this rectangle of the window (device px from its top left corner), see `GlassOptions::shape`.
     shape: Option<[f32; 4]>,
     shadow: Option<Shadow>,
+    /// Notch ears, see `GlassOptions::notch_ear`.
+    notch_ear: Option<[f32; 2]>,
     effects: super::GlassEffects,
     /// When the shape last changed: while that is recent the engine does not wait long for a frame (`Engine::frame_wait_ms`).
     shape_changed: Option<Instant>,
@@ -646,6 +648,7 @@ impl Win {
             cut_corners: opts.cut_corners,
             shape: opts.shape,
             shadow: opts.shadow,
+            notch_ear: opts.notch_ear,
             effects: super::GlassEffects::default(),
             shape_changed: None,
             visible: false,
@@ -723,7 +726,7 @@ impl Win {
     /// worth it right now: the shape of a covered window moved (it may be in view now), or the glass was nothing at all (an island
     /// attached with an empty shape, which is never "covered") and now has an area.
     fn set_options(&mut self, opts: GlassOptions) -> bool {
-        let before = GlassOptions { dark: self.dark, radius_px: self.radius_px, cut_corners: self.cut_corners, shape: self.shape, shadow: self.shadow };
+        let before = GlassOptions { dark: self.dark, radius_px: self.radius_px, cut_corners: self.cut_corners, shape: self.shape, shadow: self.shadow, notch_ear: self.notch_ear };
         if before == opts {
             return false;
         }
@@ -738,11 +741,12 @@ impl Win {
         self.dark = opts.dark;
         self.radius_px = opts.radius_px;
         self.cut_corners = opts.cut_corners;
-        if before.shape != opts.shape || before.shadow != opts.shadow {
+        if before.shape != opts.shape || before.shadow != opts.shadow || before.notch_ear != opts.notch_ear {
             self.shape_changed = Some(Instant::now());
         }
         self.shape = opts.shape;
         self.shadow = opts.shadow;
+        self.notch_ear = opts.notch_ear;
         if cheap {
             // Only the shape or the shadow moved: the backdrop under the window is the one the region holds, so one draw with another
             // constant is all it takes (no copy of the screen, no pyramid, no read back). This is what an animation of the shape costs.
@@ -805,7 +809,7 @@ fn glass_on_screen(geo: &WinGeo, shape: Option<[f32; 4]>) -> Option<Rc> {
     if geo.w == 0 || geo.h == 0 || shape_is_empty(shape) {
         return None;
     }
-    let [x, y, gw, gh] = Geometry { w: geo.w, h: geo.h, origin: (0, 0), scale: 1.0, radius_px: 0.0, cut_corners: false, shape, shadow: None }.glass_rect();
+    let [x, y, gw, gh] = Geometry { w: geo.w, h: geo.h, origin: (0, 0), scale: 1.0, radius_px: 0.0, cut_corners: false, shape, shadow: None, notch_ear: None }.glass_rect();
     let r = Rc::new(geo.x + x.floor() as i32, geo.y + y.floor() as i32, geo.x + (x + gw).ceil() as i32, geo.y + (y + gh).ceil() as i32);
     (!r.is_empty()).then_some(r)
 }
@@ -869,6 +873,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         cut_corners: w.cut_corners,
         shape: w.shape,
         shadow: w.shadow,
+        notch_ear: w.notch_ear,
     };
     // the corner radius is the glass's own: a shape's is kept inside the shape, not inside the window that holds it
     let [_, _, glass_w, glass_h] = g.glass_rect();
@@ -1227,6 +1232,7 @@ impl Engine {
                     w.restale();
                     w.presented = None;
                     self.cover_due = true;
+                    self.exclude_again(hwnd);
                 }
             }
             Cmd::LookChanged => {
@@ -1557,6 +1563,7 @@ impl Engine {
     /// Looks at every window: gone ones are dropped, the others get their geometry and are marked dirty when it changed.
     fn measure_all(&mut self) {
         let mut moved = false;
+        let mut back: Vec<isize> = Vec::new();
         let keys: Vec<isize> = self.wins.keys().copied().collect();
         for k in keys {
             match unsafe { measure(k, &mut self.dwm, Instant::now()) } {
@@ -1583,6 +1590,7 @@ impl Engine {
                             w.restale();
                             w.presented = None; // it may have been off screen a long while
                             self.cover_due = true;
+                            back.push(k);
                             moved = true;
                         }
                         if w.geo != Some(g) {
@@ -1595,6 +1603,9 @@ impl Engine {
         }
         if moved {
             self.last_activity = Instant::now();
+        }
+        for hwnd in back {
+            self.exclude_again(hwnd);
         }
     }
 
@@ -1805,10 +1816,11 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        // at warn: it is the only trace in a normal rustyfiles.log of why the windows are missing from screenshots (#5901)
         if fell_back {
-            log::info!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
+            log::warn!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
         } else {
-            log::info!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
+            log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
         self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);
@@ -1828,6 +1840,25 @@ impl Engine {
         }
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
+        }
+    }
+
+    /// A window that was hidden shows again while Desktop Duplication captures: its `WDA_EXCLUDEFROMCAPTURE` is set anew and the
+    /// duplications it stands on are made anew. The capture session gets its list again at the same moment (`measure_all`); without the
+    /// same here, a Dock that had hidden itself could come back on Windows 10 with its own black shape as its backdrop (#6002).
+    fn exclude_again(&mut self, hwnd: isize) {
+        if self.mode != CaptureMode::Affinity || self.reveal_until.is_some() {
+            return;
+        }
+        let _ = super::reapply_affinity(hwnd);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        let on: Vec<isize> = self.wins.get(&hwnd).and_then(|w| w.geo).map(|g| g.monitors().collect()).unwrap_or_default();
+        for hmon in on {
+            if let Some(m) = self.mons.get_mut(&hmon) {
+                m.resume();
+            }
         }
     }
 
@@ -2407,7 +2438,7 @@ mod tests {
     /// The look is part of what the loop guard compares: the same picture with another look is not skipped.
     #[test]
     fn the_loop_guard_sees_a_new_look() {
-        let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+        let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         let lenses = LensList::default();
         let a = Presented { hash: 7, geo, look: Look::regular(false, &LookParams::DEFAULT), lenses, effects: super::super::GlassEffects::default() };
         let b = Presented { look: Look::regular(false, &LookParams { frost: 80.0, ..LookParams::DEFAULT }), ..a };
@@ -2537,7 +2568,7 @@ mod tests {
         w.geo = Some(geo);
         w.dirty = false;
         w.stale = false;
-        let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+        let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         w.presented = Some(Presented { hash: 7, geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default(), effects: super::super::GlassEffects::default() });
         w
     }
@@ -2569,6 +2600,19 @@ mod tests {
         e.excl.set_visible(1, true);
         e.excl.set_visible(2, true);
         assert_eq!(e.excl.version(), version + 1);
+    }
+
+    /// The same with Desktop Duplication: showing asks for a new picture there too, and never while a snip has the windows revealed.
+    #[test]
+    fn showing_an_island_with_desktop_duplication_draws_it_anew() {
+        for revealed in [false, true] {
+            let mut e = idle_engine(CaptureMode::Affinity);
+            e.reveal_until = revealed.then(|| Instant::now() + Duration::from_secs(1));
+            e.wins.insert(1, settled_window(1, geo_at(0, 0, 400, 80, 1)));
+            e.command(Cmd::Shown { hwnd: 1 });
+            let w = &e.wins[&1];
+            assert!(w.dirty && w.stale && w.presented.is_none());
+        }
     }
 
     /// A window that comes into view again is drawn at once from a fresh backdrop and presented whatever the loop guard remembers: the

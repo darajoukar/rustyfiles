@@ -104,11 +104,18 @@ const VISIBLE: usize = 11;
 const MAX_ROWS: usize = 40;
 const ROW_H: f32 = 38.;
 const ROW_GAP: f32 = 2.;
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
+// Baloo starts a process per query. Keep local matches immediate while a word is being typed.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 160 } else { 60 });
 
 /// Case-folded key for deduplicating Windows paths regardless of trailing separators.
 pub(crate) fn path_key(p: &Path) -> String {
     let raw = p.to_string_lossy();
+    #[cfg(target_os = "linux")]
+    if p.is_absolute() {
+        // Case and trailing backslashes distinguish files on Linux.
+        let trimmed = raw.trim_end_matches('/');
+        return if trimmed.is_empty() { "/".into() } else { trimmed.to_owned() };
+    }
     let trimmed = raw.trim_end_matches(['\\', '/']);
     if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
         format!("{}\\", trimmed.to_lowercase())
@@ -420,6 +427,11 @@ impl QuickJump {
         };
         this.rebuild_rows(true, cx);
         this
+    }
+
+    /// Whether the keyboard is in Quick jump's box.
+    pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     fn on_query_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -762,6 +774,15 @@ mod tests {
         ];
         let (_, rows) = merge_rows(JumpMode::PickerOpen, None, "rustyfiles", &[], &indexed);
         assert_eq!(rows[0].path, PathBuf::from(r"C:\AI\rustyfiles"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn path_key_keeps_distinct_linux_names() {
+        assert_ne!(path_key(Path::new("/tmp/A")), path_key(Path::new("/tmp/a")));
+        assert_ne!(path_key(Path::new(r"/tmp/a\")), path_key(Path::new("/tmp/a")));
+        assert_eq!(path_key(Path::new("/tmp/a/")), "/tmp/a");
+        assert_eq!(path_key(Path::new("/")), "/");
     }
 
     #[test]

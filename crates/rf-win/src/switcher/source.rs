@@ -16,8 +16,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
+    EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
 };
 use windows::core::{BOOL, w};
 
@@ -70,7 +70,7 @@ pub fn is_shell_window(h: isize) -> bool {
 
 // ---------------------------------------------------------------- the facts
 
-fn cloak_bits(h: HWND) -> u32 {
+pub(crate) fn cloak_bits(h: HWND) -> u32 {
     let mut v: u32 = 0;
     if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() { v } else { 0 }
 }
@@ -109,6 +109,7 @@ fn facts_of(h: HWND) -> WindowFacts {
     if !visible {
         return f;
     }
+    f.off_taskbar = crate::tasklist::off_taskbar(raw);
     f.cloak = cloak_bits(h);
     f.minimized = unsafe { IsIconic(h) }.as_bool();
     f.class = class_of(h);
@@ -123,6 +124,12 @@ fn facts_of(h: HWND) -> WindowFacts {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     f.pid = pid;
     f.shell_window = is_shell_window(raw);
+    if f.class.eq_ignore_ascii_case("ApplicationFrameWindow")
+        && f.ex_style & super::rules::WS_EX_TOPMOST != 0
+        && f.ex_style & (super::rules::WS_EX_NOACTIVATE | super::rules::WS_EX_TOOLWINDOW) == 0
+    {
+        f.immersive_fullscreen = crate::dock::fullscreen::window_band(h).is_some_and(crate::dock::fullscreen::is_immersive_app_band);
+    }
     f
 }
 
@@ -136,6 +143,20 @@ pub fn gather() -> Vec<WindowFacts> {
     let mut out: Vec<WindowFacts> = Vec::with_capacity(512);
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<WindowFacts> as isize));
+    }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still finds their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !out.iter().any(|w| w.hwnd == raw) {
+            out.push(facts_of(next));
+        }
+        cur = Some(next);
     }
     out
 }
