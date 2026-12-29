@@ -221,6 +221,18 @@ fn nonnull(h: *mut std::ffi::c_void, what: &str) -> anyhow::Result<Handle> {
     Ok(Handle(h))
 }
 
+/// The host and the port of `host:port`, 443 when none is written: WinHttpConnect takes them apart, and refused a calendar's address
+/// with a port of its own (issue 7618). An IPv6 address stands in brackets. `None` for a port that is none.
+fn host_and_port(authority: &str) -> Option<(&str, u16)> {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => {
+            let port = if port.is_empty() { 443 } else { port.parse().ok().filter(|p| *p != 0)? };
+            Some((host, port))
+        }
+        _ => Some((authority, 443)),
+    }
+}
+
 /// GET of an `https://` URL with WinHTTP; the body as text. Errors for a status other than 200, a body over the limit, a timeout.
 pub fn http_get(url: &str, timeout_ms: u32) -> anyhow::Result<String> {
     http_get_limited(url, timeout_ms, MAX_BODY)
@@ -234,6 +246,7 @@ pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::
     };
     use windows::core::{PCWSTR, w};
     let (host, path) = split_https(url).ok_or_else(|| anyhow::anyhow!("not an https URL: {url}"))?;
+    let (host, port) = host_and_port(host).ok_or_else(|| anyhow::anyhow!("not a port: {host}"))?;
     let (host_w, path_w) = (crate::wide::wide(host), crate::wide::wide(path));
     let started = std::time::Instant::now();
     unsafe {
@@ -246,7 +259,7 @@ pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::
         let session = nonnull(session, "WinHttpOpen")?;
         let t = timeout_ms.min(i32::MAX as u32) as i32;
         WinHttpSetTimeouts(session.0, t, t, t, t)?;
-        let connection = nonnull(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0), "WinHttpConnect")?;
+        let connection = nonnull(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0), "WinHttpConnect")?;
         let request = nonnull(
             WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
             "WinHttpOpenRequest",
@@ -485,6 +498,14 @@ mod tests {
         );
         assert_eq!(split_https("https://api.open-meteo.com/v1/forecast?x=1"), Some(("api.open-meteo.com", "/v1/forecast?x=1")));
         assert_eq!(split_https("http://api.open-meteo.com/v1"), None);
+        assert_eq!(host_and_port("caldav.example.com"), Some(("caldav.example.com", 443)));
+        assert_eq!(host_and_port("caldav.example.com:18888"), Some(("caldav.example.com", 18888)));
+        assert_eq!(host_and_port("caldav.example.com:"), Some(("caldav.example.com", 443)));
+        assert_eq!(host_and_port("[::1]"), Some(("[::1]", 443)));
+        assert_eq!(host_and_port("[::1]:8443"), Some(("[::1]", 8443)));
+        for bad in ["a.com:0", "a.com:70000", "a.com:x"] {
+            assert_eq!(host_and_port(bad), None, "{bad}");
+        }
     }
 
     #[test]
