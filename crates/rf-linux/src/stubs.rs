@@ -1409,6 +1409,7 @@ pub mod signature {
         fn default() -> Self { Self { list: Vec::new(), verdict: Ok(()) } }
     }
     pub fn read(_path: &Path) -> Option<Signatures> { None }
+    pub fn show_certificate(_path: &Path, _index: usize, _owner: isize) -> anyhow::Result<()> { Ok(()) }
 }
 
 pub mod snip {}
