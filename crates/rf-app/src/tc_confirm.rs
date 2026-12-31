@@ -39,6 +39,16 @@ fn is_shell_target(p: &Path) -> bool {
     rf_core::hyperdrive::is_cloud(p) || p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
+/// The most names the list shows; the rest are counted in a last row ("and 12 more"), as the Status Center's cards count them.
+const LIST_MOST: usize = 100;
+
+/// The rows of the list: at most `most` names, and how many are left out. Pure.
+pub(crate) fn listed(names: &[String], most: usize) -> (Vec<String>, usize) {
+    let shown: Vec<String> = names.iter().take(most).cloned().collect();
+    let left = names.len() - shown.len();
+    (shown, left)
+}
+
 /// Whether a typed target says where it is by itself: a whole path of a disk or a share, or a shell place. Pure.
 pub(crate) fn is_whole_target(p: &Path) -> bool {
     p.is_absolute() || is_shell_target(p)
@@ -48,6 +58,8 @@ pub(crate) fn is_whole_target(p: &Path) -> bool {
 struct Confirm {
     target: Option<Entity<InputState>>,
     names: Vec<SharedString>,
+    /// How many items the list leaves out (past [`LIST_MOST`]).
+    left: usize,
     /// The keyboard's place when there is no box (a delete): inside the dialog, so its Enter and Esc reach it.
     focus: FocusHandle,
     _sub: Option<Subscription>,
@@ -70,8 +82,15 @@ impl Render for Confirm {
             .border_color(p.border)
             .bg(p.content_bg)
             .py_1();
+        // (each row keeps its height and the list scrolls: a row that truncates its text may shrink in a flex column, so with more
+        // names than the 220 px hold the rows were squeezed to a pixel each and the names showed as dashes, e.g. a Delete of 22 items)
         for name in &self.names {
-            list = list.child(div().px_2().py(px(2.)).text_sm().text_color(p.text).truncate().child(name.clone()));
+            list = list.child(div().flex_shrink_0().px_2().py(px(2.)).text_sm().text_color(p.text).truncate().child(name.clone()));
+        }
+        if self.left > 0 {
+            list = list.child(
+                div().flex_shrink_0().px_2().py(px(2.)).text_sm().text_color(p.text_tertiary).child(t!("ve {n} öğe daha").replace("{n}", &self.left.to_string())),
+            );
         }
         v_flex().w_full().gap_2().track_focus(&self.focus).children(target).child(list)
     }
@@ -92,6 +111,7 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
             window.focus(&handle, cx);
         }
         *made.borrow_mut() = target.clone();
+        let (names, left) = listed(&names, LIST_MOST);
         let names: Vec<SharedString> = names.into_iter().map(SharedString::from).collect();
         let view = cx.new(|cx| {
             let sub = target.as_ref().map(|i| {
@@ -102,7 +122,7 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
                     }
                 })
             });
-            Confirm { target, names, focus: cx.focus_handle(), _sub: sub }
+            Confirm { target, names, left, focus: cx.focus_handle(), _sub: sub }
         });
         let (keys, enter) = (view.clone(), view.clone());
         Body {
@@ -214,6 +234,16 @@ mod tests {
         assert!(is_whole_target(Path::new(r"\\server\share\x")));
         assert!(!is_whole_target(Path::new("new folder")));
         assert!(!is_whole_target(Path::new(r"sub\folder")));
+    }
+
+    /// A long list shows its first names and counts the rest.
+    #[test]
+    fn a_long_list_counts_what_it_leaves_out() {
+        let names: Vec<String> = (0..22).map(|i| format!("IMG_{i:04}.jpg")).collect();
+        assert_eq!(super::listed(&names, 100), (names.clone(), 0));
+        let (shown, left) = super::listed(&names, 8);
+        assert_eq!((shown.len(), left), (8, 14));
+        assert_eq!(shown[0], "IMG_0000.jpg");
     }
 
     #[test]
