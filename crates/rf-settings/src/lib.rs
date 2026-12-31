@@ -1517,6 +1517,8 @@ pub struct Settings {
     /// The file's details under its preview (type, size, dates, location, the hash button). Asked for on the rustyfiles Discord: "Hope
     /// the Properties can have an option to hide".
     pub preview_details: bool,
+    /// The "Calculate hash" button under those details (discussion 5115). On; Properties has the hashes either way.
+    pub preview_hash_button: bool,
     /// An RGB histogram of the picture displayed in the right pane.
     #[serde(skip_serializing_if = "is_false")]
     pub preview_histogram: bool,
@@ -3507,6 +3509,7 @@ impl Default for Settings {
             before_bundle: None,
             tab_terminal_button: true,
             preview_details: true,
+            preview_hash_button: true,
             preview_histogram: false,
             preview_folder_contents: false,
             preview_autoplay_video: false,
