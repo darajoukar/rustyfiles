@@ -1043,6 +1043,11 @@ fn show_place(place: Place, cx: &mut App) {
     ui(cx).shortcut_box = None;
 }
 
+/// Whether opening Settings goes to the Overview (`on`: the setting) instead of the page shown last or the one `asked` for.
+fn starts_on_overview(on: bool, asked: bool) -> bool {
+    on && !asked
+}
+
 /// A tab goes to Settings (not one that shows it already and comes to the front): the shortcut list is whole again. The box is
 /// also made anew for this window: the one it was made in may be closed.
 pub(crate) fn entered(cx: &mut App) {
@@ -1059,11 +1064,6 @@ pub(crate) fn entered(cx: &mut App) {
     ui(cx).trail.clear();
     // (an add-on installed on the last visit stands with the installed ones now)
     crate::addons_page::start_addon_order(cx);
-}
-
-/// Whether opening Settings goes to the Overview (`on`: the setting) instead of the page shown last or the one `asked` for.
-fn starts_on_overview(on: bool, asked: bool) -> bool {
-    on && !asked
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
